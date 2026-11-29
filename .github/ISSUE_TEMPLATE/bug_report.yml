@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a DPS, hitsplat, XP tracking, or panel issue in Combat Breakdown
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - DPS / Active DPS calculation
+        - Hitsplat / Combat XP tracking
+        - Weapon speed / pending ticks
+        - Sparkline / Pin A/B comparison
+        - Sidebar panel / HUD overlay
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: RuneLite version and Combat Breakdown version
+      placeholder: "e.g. RuneLite 1.11.x, Plugin Hub latest"
+    validations:
+      required: true
+
+  - type: input
+    id: setup
+    attributes:
+      label: Encounter, NPC, and weapon / combat style
+      placeholder: "e.g. Vardorvis, Soulreaper axe / Barrage / Blowpipe"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the inaccurate stat, UI issue, or error and what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: RuneLite logs or screenshot notes
+      description: Paste any relevant lines from `~/.runelite/logs/client.log` or attach a screenshot.
+      render: text

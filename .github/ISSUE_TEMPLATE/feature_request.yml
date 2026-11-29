@@ -1,0 +1,20 @@
+name: Feature request
+description: Propose a new combat metric, comparison view, or setting for Combat Breakdown
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: PvM or training use case
+      description: Describe what combat data or comparison you want to track.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Outline how the metric, overlay, or sidebar panel should work.
+    validations:
+      required: true
