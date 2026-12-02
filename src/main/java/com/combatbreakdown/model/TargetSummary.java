@@ -72,6 +72,41 @@ public class TargetSummary
 		}
 	}
 
+	public void mergeSummary(TargetSummary other)
+	{
+		if (other == null)
+		{
+			return;
+		}
+		if (combatLevel <= 0 && other.combatLevel > 0)
+		{
+			combatLevel = other.combatLevel;
+		}
+		kills += other.kills;
+		totalDurationTicks += other.totalDurationTicks;
+		if (other.fastestKillTicks > 0 && (fastestKillTicks <= 0 || other.fastestKillTicks < fastestKillTicks))
+		{
+			fastestKillTicks = other.fastestKillTicks;
+		}
+		if (other.slowestKillTicks > slowestKillTicks)
+		{
+			slowestKillTicks = other.slowestKillTicks;
+		}
+		totalDirectDamage += other.totalDirectDamage;
+		totalStatusDamage += other.totalStatusDamage;
+		totalHitsLanded += other.totalHitsLanded;
+		totalMisses += other.totalMisses;
+		if (other.maxHit > maxHit)
+		{
+			maxHit = other.maxHit;
+		}
+		totalDamageTaken += other.totalDamageTaken;
+		totalHealing += other.totalHealing;
+		totalSupplyCostGp += other.totalSupplyCostGp;
+		totalLootValueGp += other.totalLootValueGp;
+		lastKilledEpochMs = Math.max(lastKilledEpochMs, other.lastKilledEpochMs);
+	}
+
 	public long getTotalDamage()
 	{
 		return totalDirectDamage + totalStatusDamage;

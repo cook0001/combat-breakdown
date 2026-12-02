@@ -36,7 +36,7 @@ public final class CombatSessionTracker
 		final int npcIndex;
 		final String npcName;
 		final int combatLevel;
-		final int firstHitTick;
+		int firstHitTick;
 		int lastActivityTick;
 		long directDamage;
 		long statusDamage;
@@ -114,8 +114,17 @@ public final class CombatSessionTracker
 		double xpPerHour;
 	}
 
+	@Value
+	private static class PendingXp
+	{
+		int tick;
+		Skill skill;
+		long deltaXp;
+	}
+
 	private int idleTimeoutTicks = 10;
 	private boolean paused;
+	private int pauseStartTick = -1;
 	private boolean sessionStarted;
 
 	// Confirmed active combat ticks (excludes trailing idle cooldowns after combat stops)
@@ -124,6 +133,7 @@ public final class CombatSessionTracker
 	private int pendingActiveTicks;
 	private final Map<Integer, Integer> pendingWeaponTicks = new HashMap<>();
 	private int lastActiveTickCounted = -10000;
+	private int lastSessionTickCounted = -10000;
 
 	private int sessionTicks;
 	private int lastCombatTick = -10000;
@@ -152,6 +162,7 @@ public final class CombatSessionTracker
 
 	// Special attack tracking
 	private int lastSpecUsedTick = -100;
+	private int pendingSpecUses;
 	private int specUses;
 	private int specHits;
 	private int specMisses;
@@ -160,8 +171,7 @@ public final class CombatSessionTracker
 
 	// Combat XP tracking (includes a short pre-hit buffer since OSRS XP drops precede hitsplats by 1-2 ticks)
 	private final Map<Skill, Long> xpGainedBySkill = new EnumMap<>(Skill.class);
-	private final Map<Skill, Long> pendingPreSessionXp = new EnumMap<>(Skill.class);
-	private int pendingPreSessionXpTick = -10000;
+	private final Deque<PendingXp> pendingPreHitXp = new ArrayDeque<>();
 	private long totalCombatXpGained;
 
 	private final HitDistribution hitDistribution = new HitDistribution();
@@ -186,7 +196,66 @@ public final class CombatSessionTracker
 
 	public void setPaused(boolean paused)
 	{
-		this.paused = paused;
+		if (this.paused == paused)
+		{
+			return;
+		}
+		if (paused)
+		{
+			this.paused = true;
+			this.pauseStartTick = currentTick;
+			return;
+		}
+
+		int delta = pauseStartTick >= 0 ? Math.max(0, currentTick - pauseStartTick) : 0;
+		this.paused = false;
+		this.pauseStartTick = -1;
+		if (delta > 0)
+		{
+			if (lastCombatTick > -10000)
+			{
+				lastCombatTick += delta;
+			}
+			if (lastActiveTickCounted > -10000)
+			{
+				lastActiveTickCounted += delta;
+			}
+			if (lastSessionTickCounted > -10000)
+			{
+				lastSessionTickCounted += delta;
+			}
+			if (lastSparklineTick > -10000)
+			{
+				lastSparklineTick += delta;
+			}
+			if (lastSpecUsedTick > -100)
+			{
+				lastSpecUsedTick += delta;
+			}
+			for (ActiveNpcFight fight : activeNpcs.values())
+			{
+				fight.firstHitTick += delta;
+				fight.lastActivityTick += delta;
+			}
+			if (!rollingWindow.isEmpty())
+			{
+				int size = rollingWindow.size();
+				for (int i = 0; i < size; i++)
+				{
+					TimedDamage td = rollingWindow.removeFirst();
+					rollingWindow.addLast(new TimedDamage(td.getTick() + delta, td.getDamage()));
+				}
+			}
+			if (!pendingPreHitXp.isEmpty())
+			{
+				int size = pendingPreHitXp.size();
+				for (int i = 0; i < size; i++)
+				{
+					PendingXp xp = pendingPreHitXp.removeFirst();
+					pendingPreHitXp.addLast(new PendingXp(xp.getTick() + delta, xp.getSkill(), xp.getDeltaXp()));
+				}
+			}
+		}
 	}
 
 	public boolean isPaused()
@@ -194,9 +263,23 @@ public final class CombatSessionTracker
 		return paused;
 	}
 
+	public boolean isSessionStarted()
+	{
+		return sessionStarted;
+	}
+
 	public boolean isInActiveCombat()
 	{
 		return sessionStarted && !paused && inActiveBout && (currentTick - lastCombatTick) <= idleTimeoutTicks;
+	}
+
+	public void onWorldHopOrLogout()
+	{
+		activeNpcs.clear();
+		focusNpcIndex = -1;
+		endActiveBoutDiscardingTail();
+		pendingPreHitXp.clear();
+		pendingSpecUses = 0;
 	}
 
 	public void updateEquippedWeapon(int weaponItemId, @Nullable String weaponName)
@@ -213,7 +296,14 @@ public final class CombatSessionTracker
 		}
 		this.currentTick = tick;
 		this.lastSpecUsedTick = tick;
-		this.specUses++;
+		if (inActiveBout)
+		{
+			this.specUses++;
+		}
+		else
+		{
+			this.pendingSpecUses++;
+		}
 	}
 
 	public void recordSkillXp(Skill skill, long deltaXp, int tick)
@@ -223,24 +313,36 @@ public final class CombatSessionTracker
 			return;
 		}
 		this.currentTick = tick;
-		if (!sessionStarted)
+		prunePendingPreHitXp(tick);
+
+		if (inActiveBout || (sessionStarted && (tick - lastCombatTick) <= 6))
 		{
-			// Buffer up to 5 ticks so the first attack's XP drop (which fires before the hitsplat) is never lost.
-			if ((tick - pendingPreSessionXpTick) > 5)
-			{
-				pendingPreSessionXp.clear();
-			}
-			pendingPreSessionXpTick = tick;
-			pendingPreSessionXp.merge(skill, deltaXp, Long::sum);
+			xpGainedBySkill.merge(skill, deltaXp, Long::sum);
+			totalCombatXpGained += deltaXp;
 			return;
 		}
-		// Require recent combat activity so out-of-combat teleports/alchs do not inflate Combat XP/hr.
-		if (!inActiveBout && (tick - lastCombatTick) > 6)
+
+		pendingPreHitXp.addLast(new PendingXp(tick, skill, deltaXp));
+	}
+
+	private void prunePendingPreHitXp(int tick)
+	{
+		int cutoff = tick - 5;
+		while (!pendingPreHitXp.isEmpty() && pendingPreHitXp.peekFirst().getTick() < cutoff)
 		{
-			return;
+			pendingPreHitXp.removeFirst();
 		}
-		xpGainedBySkill.merge(skill, deltaXp, Long::sum);
-		totalCombatXpGained += deltaXp;
+	}
+
+	private void flushPendingPreHitXp(int tick)
+	{
+		prunePendingPreHitXp(tick);
+		while (!pendingPreHitXp.isEmpty())
+		{
+			PendingXp entry = pendingPreHitXp.removeFirst();
+			xpGainedBySkill.merge(entry.getSkill(), entry.getDeltaXp(), Long::sum);
+			totalCombatXpGained += entry.getDeltaXp();
+		}
 	}
 
 	public void addSupplyCostGp(long gpCost)
@@ -263,13 +365,25 @@ public final class CombatSessionTracker
 		{
 			summary.addLootValueGp(lootGp);
 		}
+		FightRecord fallback = null;
 		for (FightRecord recent : recentFights)
 		{
 			if (cleanName.equals(recent.getNpcName()))
 			{
-				recent.setLootValueGp(recent.getLootValueGp() + lootGp);
-				break;
+				if (recent.getLootValueGp() == 0L)
+				{
+					recent.setLootValueGp(lootGp);
+					return;
+				}
+				if (fallback == null)
+				{
+					fallback = recent;
+				}
 			}
+		}
+		if (fallback != null)
+		{
+			fallback.setLootValueGp(fallback.getLootValueGp() + lootGp);
 		}
 	}
 
@@ -284,12 +398,8 @@ public final class CombatSessionTracker
 			label,
 			weapon,
 			s.getActiveDps(),
-			s.getSessionDps(),
 			s.getAccuracyPercent(),
-			s.getMaxHit(),
-			s.getKillsPerHour(),
 			s.getCombatXpPerHour(),
-			supplyBurnPerHour,
 			netProfitPerHour
 		);
 	}
@@ -308,13 +418,26 @@ public final class CombatSessionTracker
 	public void onGameTick(int tick)
 	{
 		this.currentTick = tick;
-		pruneRollingWindow(tick);
-
-		if (!sessionStarted || paused)
+		if (paused)
 		{
 			return;
 		}
-		sessionTicks++;
+		pruneRollingWindow(tick);
+
+		if (pendingSpecUses > 0 && (tick - lastSpecUsedTick) > 5)
+		{
+			pendingSpecUses = 0;
+		}
+
+		if (!sessionStarted)
+		{
+			return;
+		}
+		if (tick > lastSessionTickCounted)
+		{
+			sessionTicks++;
+			lastSessionTickCounted = tick;
+		}
 
 		if (inActiveBout)
 		{
@@ -388,9 +511,23 @@ public final class CombatSessionTracker
 			return;
 		}
 
+		// Ensure the equipped weapon entry exists before markCombatActivity flushes pending ticks
+		WeaponStats weapon = weaponStatsById.computeIfAbsent(currentWeaponId,
+			id -> new WeaponStats(currentWeaponId, currentWeaponName));
+
 		markCombatActivity(tick);
-		ActiveNpcFight fight = activeNpcs.computeIfAbsent(npcIndex,
-			k -> new ActiveNpcFight(npcIndex, npcName, combatLevel, tick));
+
+		ActiveNpcFight existing = activeNpcs.get(npcIndex);
+		String cleanNpcName = npcName != null && !npcName.isEmpty() ? npcName : "Unknown NPC";
+		if (existing != null && !existing.npcName.equals(cleanNpcName))
+		{
+			activeNpcs.remove(npcIndex);
+			existing = null;
+		}
+		ActiveNpcFight fight = existing != null
+			? existing
+			: new ActiveNpcFight(npcIndex, cleanNpcName, combatLevel, tick);
+		activeNpcs.put(npcIndex, fight);
 		fight.lastActivityTick = tick;
 		focusNpcIndex = npcIndex;
 		lastTargetName = fight.npcName;
@@ -398,7 +535,12 @@ public final class CombatSessionTracker
 
 		boolean isMaxSplat = category == HitCategory.DIRECT_MAX_HIT;
 		int cleanDmg = category == HitCategory.DIRECT_MISS ? 0 : Math.max(0, amount);
-		boolean isSpecHit = (tick - lastSpecUsedTick) >= 0 && (tick - lastSpecUsedTick) <= 2;
+		boolean isSpecHit = (tick - lastSpecUsedTick) >= 0 && (tick - lastSpecUsedTick) <= 5;
+		if (isSpecHit && pendingSpecUses > 0)
+		{
+			specUses += pendingSpecUses;
+			pendingSpecUses = 0;
+		}
 
 		if (cleanDmg > 0)
 		{
@@ -446,10 +588,8 @@ public final class CombatSessionTracker
 
 		hitDistribution.record(cleanDmg, isMaxSplat);
 
-		WeaponStats weapon = weaponStatsById.computeIfAbsent(currentWeaponId,
-			id -> new WeaponStats(currentWeaponId, currentWeaponName));
 		weapon.recordHit(cleanDmg, isMaxSplat);
-		if (lastActiveTickCounted == tick && weapon.toSnapshot().getActiveTicks() == 0)
+		if (lastActiveTickCounted == tick && weapon.getActiveTicks() == 0)
 		{
 			weapon.addActiveTick();
 		}
@@ -458,19 +598,13 @@ public final class CombatSessionTracker
 
 	public void onIncomingHitsplat(HitCategory category, int amount, int tick)
 	{
-		if (paused || category == HitCategory.OTHER)
+		if (paused || category == HitCategory.OTHER || !sessionStarted)
 		{
 			return;
 		}
 		this.currentTick = tick;
 
-		// Ignore passive out-of-combat regen/heals if no session has started yet.
-		if (!sessionStarted && category == HitCategory.HEAL)
-		{
-			return;
-		}
-
-		if (category != HitCategory.HEAL)
+		if (category != HitCategory.HEAL && inActiveBout)
 		{
 			markCombatActivity(tick);
 		}
@@ -495,6 +629,10 @@ public final class CombatSessionTracker
 	@Nullable
 	public FightRecord onNpcDeath(int npcIndex, int tick, long nowEpochMs)
 	{
+		if (paused)
+		{
+			return null;
+		}
 		ActiveNpcFight fight = activeNpcs.remove(npcIndex);
 		if (fight == null)
 		{
@@ -504,7 +642,7 @@ public final class CombatSessionTracker
 		{
 			focusNpcIndex = -1;
 		}
-		if (fight.hitsLanded == 0 && fight.misses == 0 && fight.statusDamage == 0)
+		if (fight.hitsLanded == 0 && fight.statusDamage == 0)
 		{
 			if (activeNpcs.isEmpty())
 			{
@@ -588,11 +726,35 @@ public final class CombatSessionTracker
 		}
 	}
 
+	public void mergePersistedSummaries(List<TargetSummary> persisted)
+	{
+		if (persisted == null || persisted.isEmpty())
+		{
+			return;
+		}
+		for (TargetSummary summary : persisted)
+		{
+			if (summary == null || summary.getNpcName() == null || summary.getNpcName().trim().isEmpty())
+			{
+				continue;
+			}
+			TargetSummary existing = targetSummaries.get(summary.getNpcName());
+			if (existing == null)
+			{
+				targetSummaries.put(summary.getNpcName(), summary);
+			}
+			else
+			{
+				existing.mergeSummary(summary);
+			}
+		}
+	}
+
 	public List<TargetSummary> getTargetSummariesSorted()
 	{
 		List<TargetSummary> list = new ArrayList<>(targetSummaries.values());
 		list.sort(Comparator.comparingLong(TargetSummary::getLastKilledEpochMs).reversed()
-			.thenComparingInt(TargetSummary::getKills).reversed());
+			.thenComparing(Comparator.comparingInt(TargetSummary::getKills).reversed()));
 		return Collections.unmodifiableList(list);
 	}
 
@@ -600,11 +762,13 @@ public final class CombatSessionTracker
 	{
 		sessionStarted = false;
 		paused = false;
+		pauseStartTick = -1;
 		inActiveBout = false;
 		activeTicks = 0;
 		pendingActiveTicks = 0;
 		pendingWeaponTicks.clear();
 		lastActiveTickCounted = -10000;
+		lastSessionTickCounted = -10000;
 		sessionTicks = 0;
 		lastCombatTick = -10000;
 		totalDirectDamage = 0;
@@ -622,14 +786,14 @@ public final class CombatSessionTracker
 		dpsSparkline.clear();
 		lastSparklineTick = -10000;
 		lastSpecUsedTick = -100;
+		pendingSpecUses = 0;
 		specUses = 0;
 		specHits = 0;
 		specMisses = 0;
 		specTotalDamage = 0;
 		specMaxHit = 0;
 		xpGainedBySkill.clear();
-		pendingPreSessionXp.clear();
-		pendingPreSessionXpTick = -10000;
+		pendingPreHitXp.clear();
 		totalCombatXpGained = 0;
 		focusNpcIndex = -1;
 		lastTargetName = "";
@@ -666,12 +830,9 @@ public final class CombatSessionTracker
 		ActiveNpcFight focus = activeNpcs.get(focusNpcIndex);
 		String activeTargetName = focus != null ? focus.npcName : lastTargetName;
 		int activeTargetLvl = focus != null ? focus.combatLevel : lastTargetCombatLevel;
-		int activeFightTicks = focus != null ? Math.max(1, (currentTick - focus.firstHitTick) + 1) : 0;
-		long activeFightDamage = focus != null ? (focus.directDamage + focus.statusDamage) : 0L;
 
 		double sessionSec = sessionTicks * WeaponStats.SECONDS_PER_TICK;
-		double rollingSec = Math.min(ROLLING_WINDOW_TICKS * WeaponStats.SECONDS_PER_TICK,
-			Math.max(WeaponStats.SECONDS_PER_TICK, Math.max(effectiveActiveTicks, 1) * WeaponStats.SECONDS_PER_TICK));
+		double rollingSec = Math.min(ROLLING_WINDOW_TICKS, Math.max(1, sessionTicks)) * WeaponStats.SECONDS_PER_TICK;
 		double rolling30sDps = rollingWindowDamage > 0 ? (rollingWindowDamage / rollingSec) : 0.0;
 
 		List<SkillXpEntry> skillXp = new ArrayList<>(xpGainedBySkill.size());
@@ -696,8 +857,6 @@ public final class CombatSessionTracker
 			sessionTicks,
 			activeTargetName,
 			activeTargetLvl,
-			activeFightTicks,
-			activeFightDamage,
 			totalDirectDamage,
 			statusSnap.getTotalStatusDealt(),
 			totalHitsLanded,
@@ -836,16 +995,14 @@ public final class CombatSessionTracker
 		{
 			sessionStarted = true;
 			sessionTicks = 1;
+			lastSessionTickCounted = tick;
 			lastSparklineTick = tick;
-			if (!pendingPreSessionXp.isEmpty() && (tick - pendingPreSessionXpTick) <= 5)
-			{
-				for (Map.Entry<Skill, Long> entry : pendingPreSessionXp.entrySet())
-				{
-					xpGainedBySkill.merge(entry.getKey(), entry.getValue(), Long::sum);
-					totalCombatXpGained += entry.getValue();
-				}
-			}
-			pendingPreSessionXp.clear();
+		}
+		flushPendingPreHitXp(tick);
+		if (pendingSpecUses > 0 && (tick - lastSpecUsedTick) <= 5)
+		{
+			specUses += pendingSpecUses;
+			pendingSpecUses = 0;
 		}
 		if (inActiveBout)
 		{
@@ -911,7 +1068,7 @@ public final class CombatSessionTracker
 	private void pruneRollingWindow(int tick)
 	{
 		int cutoff = tick - ROLLING_WINDOW_TICKS;
-		while (!rollingWindow.isEmpty() && rollingWindow.peekFirst().getTick() < cutoff)
+		while (!rollingWindow.isEmpty() && rollingWindow.peekFirst().getTick() <= cutoff)
 		{
 			rollingWindowDamage -= rollingWindow.removeFirst().getDamage();
 		}
@@ -924,9 +1081,7 @@ public final class CombatSessionTracker
 	private void recordSparklineSample(int tick)
 	{
 		lastSparklineTick = tick;
-		int effectiveTicks = Math.max(1, activeTicks + pendingActiveTicks);
-		double rollingSec = Math.min(ROLLING_WINDOW_TICKS * WeaponStats.SECONDS_PER_TICK,
-			effectiveTicks * WeaponStats.SECONDS_PER_TICK);
+		double rollingSec = Math.min(ROLLING_WINDOW_TICKS, Math.max(1, sessionTicks)) * WeaponStats.SECONDS_PER_TICK;
 		double sample = rollingWindowDamage > 0 ? (rollingWindowDamage / rollingSec) : 0.0;
 		dpsSparkline.addLast(sample);
 		while (dpsSparkline.size() > MAX_SPARKLINE_POINTS)
@@ -945,8 +1100,6 @@ public final class CombatSessionTracker
 		int sessionTicks;
 		String activeTargetName;
 		int activeTargetCombatLevel;
-		int activeFightTicks;
-		long activeFightDamage;
 		long totalDirectDamage;
 		long totalStatusDamage;
 		int totalHitsLanded;

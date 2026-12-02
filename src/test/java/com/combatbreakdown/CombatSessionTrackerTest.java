@@ -235,4 +235,127 @@ public class CombatSessionTrackerTest
 		assertTrue("Plugin Hub icon width must be <= 48", hubIcon.getWidth() > 0 && hubIcon.getWidth() <= 48);
 		assertTrue("Plugin Hub icon height must be <= 72", hubIcon.getHeight() > 0 && hubIcon.getHeight() <= 72);
 	}
+
+	@Test
+	public void tickOneNotDoubleCountedAndFirstSwapWeaponGetsPendingTicks()
+	{
+		CombatSessionTracker tracker = new CombatSessionTracker();
+		tracker.setIdleTimeoutTicks(10);
+		tracker.updateEquippedWeapon(ItemID.ABYSSAL_WHIP, "Abyssal whip");
+
+		// Hitsplat on tick 100 followed by GameTick(100) must keep sessionTicks == 1
+		tracker.onOutgoingHitsplat(1, "Vorkath", 732, HitCategory.DIRECT_HIT, 30, 100);
+		tracker.onGameTick(100);
+		assertEquals(1, tracker.snapshot().getSessionTicks());
+
+		// Swap to a new weapon not yet seen; pending ticks 101-103 must be credited to it on first hit at 104
+		tracker.updateEquippedWeapon(ItemID.OSMUMTENS_FANG, "Osmumten's fang");
+		tracker.onGameTick(101);
+		tracker.onGameTick(102);
+		tracker.onGameTick(103);
+		tracker.onOutgoingHitsplat(1, "Vorkath", 732, HitCategory.DIRECT_HIT, 40, 104);
+		tracker.onGameTick(104);
+
+		List<WeaponStats.Snapshot> weapons = tracker.snapshot().getWeapons();
+		WeaponStats.Snapshot fang = weapons.stream()
+			.filter(w -> "Osmumten's fang".equals(w.getWeaponName()))
+			.findFirst()
+			.orElse(null);
+		assertNotNull(fang);
+		assertEquals(4, fang.getActiveTicks());
+	}
+
+	@Test
+	public void capturesSecondKillPreHitXpAndExpiresStaleAlchXp()
+	{
+		CombatSessionTracker tracker = new CombatSessionTracker();
+		tracker.setIdleTimeoutTicks(5);
+		tracker.updateEquippedWeapon(ItemID.ABYSSAL_WHIP, "Abyssal whip");
+
+		// Continuous alching before combat: only last 5 ticks survive; tick 10 expires
+		tracker.recordSkillXp(Skill.MAGIC, 65, 10);
+		tracker.recordSkillXp(Skill.MAGIC, 65, 13);
+		tracker.recordSkillXp(Skill.MAGIC, 65, 16); // tick 10 expired (16 - 10 = 6 > 5)
+		tracker.onOutgoingHitsplat(1, "Vorkath", 732, HitCategory.DIRECT_HIT, 30, 17);
+		tracker.onGameTick(17);
+		assertEquals(130L, tracker.snapshot().getTotalCombatXpGained());
+		tracker.onNpcDeath(1, 17, 1_000L);
+
+		// Long 20-tick respawn gap (> 6 ticks) before Kill 2
+		for (int t = 18; t <= 37; t++)
+		{
+			tracker.onGameTick(t);
+		}
+		// Kill 2 opening hit XP arrives 1 tick before hitsplat
+		tracker.recordSkillXp(Skill.STRENGTH, 120, 38);
+		tracker.onOutgoingHitsplat(2, "Vorkath", 732, HitCategory.DIRECT_HIT, 30, 39);
+		assertEquals(250L, tracker.snapshot().getTotalCombatXpGained());
+	}
+
+	@Test
+	public void rollingDpsDecaysOverIdleTicksAndPausePreservesState()
+	{
+		CombatSessionTracker tracker = new CombatSessionTracker();
+		tracker.setIdleTimeoutTicks(5);
+		tracker.updateEquippedWeapon(ItemID.ABYSSAL_WHIP, "Abyssal whip");
+
+		tracker.onOutgoingHitsplat(1, "Goblin", 2, HitCategory.DIRECT_HIT, 30, 100);
+		tracker.onGameTick(100);
+		double initialRolling = tracker.snapshot().getRolling30sDps();
+		assertEquals(50.0, initialRolling, 0.01);
+
+		// Stand idle for 9 ticks (sessionTicks = 10 -> 6.0s): rolling DPS decays to 30 / 6.0 = 5.0
+		for (int t = 101; t <= 109; t++)
+		{
+			tracker.onGameTick(t);
+		}
+		assertEquals(5.0, tracker.snapshot().getRolling30sDps(), 0.01);
+
+		// Pause for 100 ticks: rolling DPS must not be pruned and death while paused must be ignored
+		tracker.setPaused(true);
+		for (int t = 110; t <= 209; t++)
+		{
+			tracker.onGameTick(t);
+		}
+		assertEquals(null, tracker.onNpcDeath(1, 209, 2_000L));
+		assertEquals(5.0, tracker.snapshot().getRolling30sDps(), 0.01);
+
+		// Resume: fight must still complete cleanly
+		tracker.setPaused(false);
+		assertNotNull(tracker.onNpcDeath(1, 210, 3_000L));
+	}
+
+	@Test
+	public void sortsTargetSummariesNewestFirstAndHandlesIncomingRecycledAndZeroKillEdgeCases()
+	{
+		CombatSessionTracker tracker = new CombatSessionTracker();
+		tracker.setIdleTimeoutTicks(5);
+		tracker.updateEquippedWeapon(ItemID.ABYSSAL_WHIP, "Abyssal whip");
+
+		// Incoming damage before any outgoing attack must not start a session
+		tracker.onIncomingHitsplat(HitCategory.DIRECT_HIT, 10, 50);
+		assertFalse(tracker.snapshot().isSessionStarted());
+
+		// Splashed 0-damage hit then NPC dies must not count as a kill
+		tracker.onOutgoingHitsplat(5, "Imp", 2, HitCategory.DIRECT_MISS, 0, 60);
+		assertEquals(null, tracker.onNpcDeath(5, 60, 1_000L));
+		assertEquals(0, tracker.snapshot().getSessionKills());
+
+		// Recycled npcIndex with different NPC name must create a new fight
+		tracker.onOutgoingHitsplat(7, "Goblin", 2, HitCategory.DIRECT_HIT, 5, 70);
+		tracker.onOutgoingHitsplat(7, "Hobgoblin", 28, HitCategory.DIRECT_HIT, 15, 71);
+		FightRecord hob = tracker.onNpcDeath(7, 71, 2_000L);
+		assertNotNull(hob);
+		assertEquals("Hobgoblin", hob.getNpcName());
+		assertEquals(15L, hob.getDirectDamage());
+
+		// Kill 2 different targets at different timestamps; newest must sort first
+		tracker.onOutgoingHitsplat(8, "Cow", 2, HitCategory.DIRECT_HIT, 8, 80);
+		tracker.onNpcDeath(8, 80, 5_000L);
+
+		List<TargetSummary> sorted = tracker.getTargetSummariesSorted();
+		assertEquals(2, sorted.size());
+		assertEquals("Cow", sorted.get(0).getNpcName());
+		assertEquals("Hobgoblin", sorted.get(1).getNpcName());
+	}
 }

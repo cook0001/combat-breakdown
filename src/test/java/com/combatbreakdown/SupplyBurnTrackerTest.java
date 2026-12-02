@@ -147,6 +147,71 @@ public class SupplyBurnTrackerTest
 		assertFalse(SupplyBurnTracker.isConsumablePotionName("Amulet of glory(4)"));
 		assertFalse(SupplyBurnTracker.isConsumablePotionName("Watering can(4)"));
 		assertFalse(SupplyBurnTracker.isConsumablePotionName("Waterskin(3)"));
+		assertFalse(SupplyBurnTracker.isConsumablePotionName("Black mask (2)"));
+		assertFalse(SupplyBurnTracker.isConsumablePotionName("Ogre bellows (3)"));
 		assertFalse(SupplyBurnTracker.isConsumablePotionName("Fungicide spray 4"));
+	}
+
+	@Test
+	public void handlesMultiBiteFoodEliteCannonballsLastAmmoAndDescendingSorts()
+	{
+		ItemMetaLookup extendedMeta = new ItemMetaLookup()
+		{
+			@Override
+			public String getName(int itemId)
+			{
+				if (itemId == ItemID.SUMMER_PIE) return "Summer pie";
+				if (itemId == ItemID.HALF_SUMMER_PIE) return "Half a summer pie";
+				if (itemId == ItemID.MCANNONBALL) return "Cannonball";
+				if (itemId == ItemID.DRAGON_ARROW) return "Dragon arrow";
+				if (itemId == ItemID.SHARK) return "Shark";
+				return "Item #" + itemId;
+			}
+
+			@Override
+			public long getUnitPrice(int itemId)
+			{
+				if (itemId == ItemID.SUMMER_PIE) return 1000;
+				if (itemId == ItemID.HALF_SUMMER_PIE) return 500;
+				if (itemId == ItemID.MCANNONBALL) return 180;
+				if (itemId == ItemID.DRAGON_ARROW) return 1500;
+				if (itemId == ItemID.SHARK) return 900;
+				return 0;
+			}
+		};
+
+		SupplyBurnTracker tracker = new SupplyBurnTracker();
+		Map<Integer, Integer> inv0 = new HashMap<>();
+		inv0.put(ItemID.SUMMER_PIE, 1);
+		inv0.put(ItemID.MCANNONBALL, 100);
+		tracker.onStateUpdate(inv0, ItemID.DRAGON_ARROW, 1, -1, 0, Collections.emptyMap(), false, true, false, 10, extendedMeta);
+
+		// Bite 1 of Summer pie (full -> half), 60 cannonball Elite CA reload, and final Dragon arrow (1 -> 0)
+		Map<Integer, Integer> inv1 = new HashMap<>();
+		inv1.put(ItemID.HALF_SUMMER_PIE, 1);
+		inv1.put(ItemID.MCANNONBALL, 40);
+		long cost1 = tracker.onStateUpdate(inv1, -1, 0, -1, 0, Collections.emptyMap(), false, true, false, 11, extendedMeta);
+		// 500 (1 bite) + 60*180 (10800) + 1500 = 12800
+		assertEquals(12800L, cost1);
+
+		// Bite 2 of Summer pie (half -> 0)
+		Map<Integer, Integer> inv2 = new HashMap<>();
+		inv2.put(ItemID.MCANNONBALL, 40);
+		long cost2 = tracker.onStateUpdate(inv2, -1, 0, -1, 0, Collections.emptyMap(), false, true, false, 12, extendedMeta);
+		assertEquals(500L, cost2);
+
+		// Record 2 loot drops: cheap coins (500 gp) then Shark (900 gp); highest value must sort first
+		tracker.recordLootDrop(ItemID.COINS, 500, extendedMeta);
+		tracker.recordLootDrop(ItemID.SHARK, 1, extendedMeta);
+
+		BurnSnapshot snap = tracker.snapshot(60.0, 1);
+		assertEquals("Summer pie", snap.getItems().get(2).getDisplayName().startsWith("Summer") ? "Summer pie" : "");
+		// Consumed supplies sorted descending by totalCostGp: Cannonball (10800) > Dragon arrow (1500) > Summer pie (1000)
+		assertEquals(ItemID.MCANNONBALL, snap.getItems().get(0).getIconItemId());
+		assertEquals(ItemID.DRAGON_ARROW, snap.getItems().get(1).getIconItemId());
+		assertEquals(ItemID.SUMMER_PIE, snap.getItems().get(2).getIconItemId());
+		// Loot sorted descending by totalValueGp: Shark (900) > Coins (500)
+		assertEquals(ItemID.SHARK, snap.getLootItems().get(0).getItemId());
+		assertEquals(ItemID.COINS, snap.getLootItems().get(1).getItemId());
 	}
 }

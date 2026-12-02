@@ -10,7 +10,7 @@ body:
       options:
         - DPS / Active DPS calculation
         - Hitsplat / Combat XP tracking
-        - Weapon speed / pending ticks
+        - Supply burn / loot tracking
         - Sparkline / Pin A/B comparison
         - Sidebar panel / HUD overlay
         - Other

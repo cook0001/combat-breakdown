@@ -30,6 +30,8 @@ public class CombatHudOverlay extends OverlayPanel
 
 	private final CombatBreakdownPlugin plugin;
 	private final CombatBreakdownConfig config;
+	private int lastPreferredWidth = -1;
+	private Dimension cachedPreferredSize = new Dimension(178, 0);
 
 	@Inject
 	public CombatHudOverlay(CombatBreakdownPlugin plugin, CombatBreakdownConfig config)
@@ -56,7 +58,7 @@ public class CombatHudOverlay extends OverlayPanel
 		{
 			return null;
 		}
-		if (vis == CombatBreakdownConfig.HudVisibility.IN_COMBAT_ONLY && !session.isInActiveCombat())
+		if (vis == CombatBreakdownConfig.HudVisibility.IN_COMBAT_ONLY && !session.isInActiveCombat() && !session.isPaused())
 		{
 			return null;
 		}
@@ -104,10 +106,10 @@ public class CombatHudOverlay extends OverlayPanel
 				MUTED_TEXT, ACCENT_BLUE);
 		}
 
-		if (config.hudShowSupplyBurn() && config.trackSupplyBurn())
+		if (config.hudShowSupplyBurn())
 		{
 			BurnSnapshot burn = plugin.getLatestBurn();
-			if (burn != null && !burn.isEmpty())
+			if (burn != null && !burn.isEmpty() && (config.trackSupplyBurn() || burn.getTotalLootGp() > 0))
 			{
 				if (plugin.shouldDisplayGpValues())
 				{
@@ -131,7 +133,13 @@ public class CombatHudOverlay extends OverlayPanel
 			}
 		}
 
-		panelComponent.setPreferredSize(new Dimension(Math.min(maxWidth, 290), 0));
+		int targetWidth = Math.min(maxWidth, 290);
+		if (targetWidth != lastPreferredWidth)
+		{
+			lastPreferredWidth = targetWidth;
+			cachedPreferredSize = new Dimension(targetWidth, 0);
+		}
+		panelComponent.setPreferredSize(cachedPreferredSize);
 		return super.render(graphics);
 	}
 
@@ -151,9 +159,9 @@ public class CombatHudOverlay extends OverlayPanel
 	{
 		long abs = Math.abs(gp);
 		String sign = gp < 0 ? "-" : "";
-		if (abs >= 10_000_000L)
+		if (abs >= 1_000_000L)
 		{
-			return String.format(Locale.US, "%s%.1fM gp", sign, abs / 1_000_000.0);
+			return String.format(Locale.US, "%s%.2fM gp", sign, abs / 1_000_000.0);
 		}
 		if (abs >= 100_000L)
 		{

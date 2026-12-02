@@ -73,6 +73,7 @@ import net.runelite.client.util.ImageUtil;
 public class CombatBreakdownPlugin extends Plugin
 {
 	private static final String KEY_TARGET_HISTORY = "targetHistoryJson";
+	private static final String KEY_ACTIVE_TAB = "activePanelTab";
 
 	private static final Set<Skill> TRACKED_COMBAT_SKILLS = EnumSet.of(
 		Skill.ATTACK,
@@ -155,10 +156,12 @@ public class CombatBreakdownPlugin extends Plugin
 
 	private HistorySerializer historySerializer;
 	private NavigationButton navButton;
-	private CombatBreakdownPanel panel;
+	private volatile CombatBreakdownPanel panel;
 
+	private volatile boolean running;
 	private volatile boolean ironmanAccount;
 	private volatile boolean panelDirty;
+	private volatile boolean supplyDeltaPending;
 
 	@Getter
 	private volatile SessionSnapshot latestSession;
@@ -193,8 +196,10 @@ public class CombatBreakdownPlugin extends Plugin
 	}
 
 	@Override
-	protected void startUp()
+	protected void startUp() throws Exception
 	{
+		running = true;
+		supplyDeltaPending = false;
 		historySerializer = new HistorySerializer(gson);
 		sessionTracker.setIdleTimeoutTicks(config.idleTimeoutTicks());
 
@@ -206,15 +211,26 @@ public class CombatBreakdownPlugin extends Plugin
 
 		publishSnapshots();
 
-		panel = new CombatBreakdownPanel(this, configManager, itemManager);
 		BufferedImage icon = ImageUtil.loadImageResource(getClass(), "/com/combatbreakdown/icon.png");
-		navButton = NavigationButton.builder()
-			.tooltip("Combat Breakdown")
-			.icon(icon)
-			.priority(7)
-			.panel(panel)
-			.build();
-		clientToolbar.addNavigation(navButton);
+		Runnable initUi = () -> {
+			CombatBreakdownPanel created = new CombatBreakdownPanel(this, configManager, itemManager);
+			panel = created;
+			navButton = NavigationButton.builder()
+				.tooltip("Combat Breakdown")
+				.icon(icon)
+				.priority(7)
+				.panel(created)
+				.build();
+			clientToolbar.addNavigation(navButton);
+		};
+		if (SwingUtilities.isEventDispatchThread())
+		{
+			initUi.run();
+		}
+		else
+		{
+			SwingUtilities.invokeAndWait(initUi);
+		}
 		overlayManager.add(hudOverlay);
 
 		clientThread.invokeLater(this::syncAccountAndEquipmentOnClientThread);
@@ -223,21 +239,33 @@ public class CombatBreakdownPlugin extends Plugin
 	@Override
 	protected void shutDown()
 	{
+		running = false;
+		supplyDeltaPending = false;
 		if (navButton != null)
 		{
 			clientToolbar.removeNavigation(navButton);
 			navButton = null;
 		}
 		overlayManager.remove(hudOverlay);
-		if (panel != null)
+		CombatBreakdownPanel currentPanel = panel;
+		panel = null;
+		if (currentPanel != null)
 		{
-			panel.dispose();
-			panel = null;
+			if (SwingUtilities.isEventDispatchThread())
+			{
+				currentPanel.dispose();
+			}
+			else
+			{
+				SwingUtilities.invokeLater(currentPanel::dispose);
+			}
 		}
 		synchronized (this)
 		{
 			sessionTracker.resetSessionOnly();
+			sessionTracker.clearPersistedHistory();
 			sessionTracker.clearPinnedComparison();
+			sessionTracker.updateEquippedWeapon(-1, "Unarmed");
 			supplyTracker.reset();
 			lastSkillXp.clear();
 			lastSpecEnergy = -1;
@@ -254,8 +282,10 @@ public class CombatBreakdownPlugin extends Plugin
 		GameState state = event.getGameState();
 		if (state == GameState.LOGIN_SCREEN || state == GameState.HOPPING)
 		{
+			supplyDeltaPending = false;
 			synchronized (this)
 			{
+				sessionTracker.onWorldHopOrLogout();
 				supplyTracker.invalidateBaseline();
 				lastSkillXp.clear();
 				lastSpecEnergy = -1;
@@ -274,9 +304,24 @@ public class CombatBreakdownPlugin extends Plugin
 		{
 			return;
 		}
+		String key = event.getKey();
+		if (KEY_TARGET_HISTORY.equals(key) || KEY_ACTIVE_TAB.equals(key))
+		{
+			return;
+		}
 		synchronized (this)
 		{
 			sessionTracker.setIdleTimeoutTicks(config.idleTimeoutTicks());
+			if ("persistTargetHistory".equals(key) && config.persistTargetHistory() && historySerializer != null)
+			{
+				String saved = configManager.getConfiguration(CombatBreakdownConfig.GROUP, KEY_TARGET_HISTORY);
+				sessionTracker.mergePersistedSummaries(historySerializer.deserialize(saved));
+			}
+			if ("trackSupplyBurn".equals(key))
+			{
+				supplyTracker.invalidateBaseline();
+				supplyDeltaPending = config.trackSupplyBurn();
+			}
 		}
 		publishSnapshots();
 		notifyPanel();
@@ -313,7 +358,7 @@ public class CombatBreakdownPlugin extends Plugin
 		long totalDropGp = 0L;
 		synchronized (this)
 		{
-			if (sessionTracker.isPaused())
+			if (sessionTracker.isPaused() || !sessionTracker.isSessionStarted())
 			{
 				return;
 			}
@@ -376,7 +421,9 @@ public class CombatBreakdownPlugin extends Plugin
 		}
 		WorldPoint playerLoc = local.getWorldLocation();
 		WorldPoint tileLoc = event.getTile().getWorldLocation();
-		if (playerLoc != null && playerLoc.equals(tileLoc))
+		if (playerLoc != null && tileLoc != null
+			&& playerLoc.getPlane() == tileLoc.getPlane()
+			&& playerLoc.distanceTo(tileLoc) <= 2)
 		{
 			int canonicalId = itemManager.canonicalize(event.getItem().getId());
 			synchronized (this)
@@ -474,7 +521,8 @@ public class CombatBreakdownPlugin extends Plugin
 		}
 		if (config.trackSupplyBurn())
 		{
-			processSupplyDeltaOnClientThread();
+			// Coalesce until GameTick so same-tick ItemSpawned and Rune Pouch varbits arrive first.
+			supplyDeltaPending = true;
 		}
 	}
 
@@ -502,26 +550,33 @@ public class CombatBreakdownPlugin extends Plugin
 		}
 		else if (config.trackSupplyBurn() && RUNE_POUCH_VARBITS.contains(varbit))
 		{
-			processSupplyDeltaOnClientThread();
+			supplyDeltaPending = true;
 		}
 	}
 
 	@Subscribe
 	public void onGameTick(GameTick event)
 	{
-		if (client.getGameState() != GameState.LOGGED_IN)
+		if (!running || client.getGameState() != GameState.LOGGED_IN)
 		{
 			return;
 		}
+		if (supplyDeltaPending && config.trackSupplyBurn())
+		{
+			supplyDeltaPending = false;
+			processSupplyDeltaOnClientThread();
+		}
 		boolean activeBefore;
 		boolean started;
+		boolean pausedNow;
 		synchronized (this)
 		{
 			activeBefore = sessionTracker.isInActiveCombat();
 			sessionTracker.onGameTick(client.getTickCount());
-			started = sessionTracker.snapshot().isSessionStarted();
+			started = sessionTracker.isSessionStarted();
+			pausedNow = sessionTracker.isPaused();
 		}
-		if (started || activeBefore || panelDirty)
+		if ((!pausedNow && (started || activeBefore)) || panelDirty)
 		{
 			publishSnapshots();
 			panelDirty = false;
@@ -621,7 +676,7 @@ public class CombatBreakdownPlugin extends Plugin
 
 	private void syncAccountAndEquipmentOnClientThread()
 	{
-		if (client.getGameState() != GameState.LOGGED_IN)
+		if (!running || client.getGameState() != GameState.LOGGED_IN)
 		{
 			return;
 		}

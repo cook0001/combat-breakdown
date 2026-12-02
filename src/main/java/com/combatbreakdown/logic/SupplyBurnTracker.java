@@ -31,7 +31,19 @@ public final class SupplyBurnTracker
 
 	private static final Set<Integer> RUNE_IDS;
 	private static final Set<Integer> COMMON_FOOD_IDS;
+	private static final Set<Integer> MULTI_BITE_FOOD_IDS;
+	private static final Map<Integer, MultiBiteSpec> MULTI_BITE_SPECS;
 	private static final Set<Integer> CANNONBALL_IDS;
+
+	@Value
+	private static class MultiBiteSpec
+	{
+		String key;
+		int fullItemId;
+		String displayName;
+		int bites;
+		int maxBites;
+	}
 
 	static
 	{
@@ -77,15 +89,23 @@ public final class SupplyBurnTracker
 		food.add(ItemID.POTATO_TUNA_SWEETCORN);
 		food.add(ItemID.POTATO_MUSHROOM_ONION);
 		food.add(ItemID.POTATO_CHEESE);
-		food.add(ItemID.SUMMER_PIE);
-		food.add(ItemID.PINEAPPLE_PIZZA);
 		food.add(ItemID.BASS);
 		food.add(ItemID.JUG_WINE);
-		food.add(ItemID.CAKE);
 		food.add(ItemID.BLIGHTED_ANGLERFISH);
 		food.add(ItemID.BLIGHTED_MANTARAY);
 		food.add(ItemID.BLIGHTED_KARAMBWAN);
 		COMMON_FOOD_IDS = Collections.unmodifiableSet(food);
+
+		Map<Integer, MultiBiteSpec> multi = new HashMap<>();
+		multi.put(ItemID.SUMMER_PIE, new MultiBiteSpec("summer_pie", ItemID.SUMMER_PIE, "Summer pie", 2, 2));
+		multi.put(ItemID.HALF_SUMMER_PIE, new MultiBiteSpec("summer_pie", ItemID.SUMMER_PIE, "Summer pie", 1, 2));
+		multi.put(ItemID.PINEAPPLE_PIZZA, new MultiBiteSpec("pineapple_pizza", ItemID.PINEAPPLE_PIZZA, "Pineapple pizza", 2, 2));
+		multi.put(ItemID.HALF_PINEAPPLE_PIZZA, new MultiBiteSpec("pineapple_pizza", ItemID.PINEAPPLE_PIZZA, "Pineapple pizza", 1, 2));
+		multi.put(ItemID.CAKE, new MultiBiteSpec("cake", ItemID.CAKE, "Cake", 3, 3));
+		multi.put(ItemID.PARTIAL_CAKE, new MultiBiteSpec("cake", ItemID.CAKE, "Cake", 2, 3));
+		multi.put(ItemID.CAKE_SLICE, new MultiBiteSpec("cake", ItemID.CAKE, "Cake", 1, 3));
+		MULTI_BITE_SPECS = Collections.unmodifiableMap(multi);
+		MULTI_BITE_FOOD_IDS = Collections.unmodifiableSet(multi.keySet());
 
 		Set<Integer> cballs = new HashSet<>();
 		cballs.add(ItemID.MCANNONBALL);
@@ -103,8 +123,9 @@ public final class SupplyBurnTracker
 	private int prevWeaponQty;
 
 	private int lastEatTick = -100;
-	private int lastEatItemId = -1;
+	private final Map<Integer, Integer> recentEatTickByItem = new HashMap<>();
 	private int lastDrinkTick = -100;
+	private final Map<Integer, Integer> recentDrinkTickByItem = new HashMap<>();
 	private final Map<Integer, Integer> recentDroppedTickByItem = new HashMap<>();
 
 	private final Map<String, SupplyUsage> usageByKey = new LinkedHashMap<>();
@@ -145,11 +166,18 @@ public final class SupplyBurnTracker
 		if ("eat".equals(lower))
 		{
 			lastEatTick = tick;
-			lastEatItemId = itemId;
+			if (itemId > 0)
+			{
+				recentEatTickByItem.put(itemId, tick);
+			}
 		}
 		else if ("drink".equals(lower))
 		{
 			lastDrinkTick = tick;
+			if (itemId > 0)
+			{
+				recentDrinkTickByItem.put(itemId, tick);
+			}
 		}
 	}
 
@@ -178,6 +206,11 @@ public final class SupplyBurnTracker
 		lootByItemId.clear();
 		totalCostGp = 0L;
 		totalLootGp = 0L;
+		lastEatTick = -100;
+		lastDrinkTick = -100;
+		storageGraceUntilTick = -1;
+		recentEatTickByItem.clear();
+		recentDrinkTickByItem.clear();
 		recentDroppedTickByItem.clear();
 		invalidateBaseline();
 	}
@@ -240,12 +273,17 @@ public final class SupplyBurnTracker
 			deltaGp += detectPotionDoses(prevInv, safeInv, tick, meta);
 		}
 
-		// 2. Track food eaten (1-2 per tick for single or combo eats).
-		if (inCombat || recentEat)
+		// 2. Track food eaten (including multi-bite pies/pizzas/cakes and Jug of wine via Drink).
+		if (inCombat || recentEat || recentDrink)
 		{
+			deltaGp += detectMultiBiteFood(prevInv, safeInv, tick, meta);
 			for (Map.Entry<Integer, Integer> entry : prevInv.entrySet())
 			{
 				int itemId = entry.getKey();
+				if (MULTI_BITE_FOOD_IDS.contains(itemId))
+				{
+					continue;
+				}
 				int prevQty = entry.getValue();
 				int nowQty = safeInv.getOrDefault(itemId, 0);
 				int diff = prevQty - nowQty;
@@ -253,8 +291,12 @@ public final class SupplyBurnTracker
 				{
 					continue;
 				}
-				boolean matchedFood = COMMON_FOOD_IDS.contains(itemId)
-					|| (recentEat && itemId == lastEatItemId && !isConsumablePotionName(meta.getName(itemId)));
+				boolean explicitlyEaten = recentEat && wasRecentlyConsumed(recentEatTickByItem, itemId, tick);
+				boolean explicitlyDrunkWine = recentDrink && itemId == ItemID.JUG_WINE
+					&& wasRecentlyConsumed(recentDrinkTickByItem, itemId, tick);
+				boolean matchedFood = ((inCombat || recentEat) && COMMON_FOOD_IDS.contains(itemId))
+					|| (explicitlyEaten && !isConsumablePotionName(meta.getName(itemId)))
+					|| explicitlyDrunkWine;
 				if (matchedFood)
 				{
 					String name = cleanName(meta.getName(itemId), itemId);
@@ -268,26 +310,30 @@ public final class SupplyBurnTracker
 		// 3. Track equipped ammo, stackable thrown weapons, cannonballs, and runes strictly during active combat.
 		if (inCombat)
 		{
-			if (ammoId > 0 && ammoId == prevAmmoId && prevAmmoQty > ammoQty)
+			if (prevAmmoId > 0 && (ammoId == prevAmmoId || ammoId <= 0))
 			{
-				int spent = prevAmmoQty - ammoQty;
-				if (spent <= 20)
+				int nowAmmoQty = ammoId == prevAmmoId ? ammoQty : 0;
+				int spent = prevAmmoQty - nowAmmoQty;
+				int maxAllowed = ammoId == prevAmmoId ? 20 : 5;
+				if (spent > 0 && spent <= maxAllowed)
 				{
-					String name = cleanName(meta.getName(ammoId), ammoId);
-					long cost = (long) Math.max(0, meta.getUnitPrice(ammoId)) * spent;
-					recordUsage("ammo:" + ammoId, name, ammoId, SupplyCategory.AMMO, spent, cost);
+					String name = cleanName(meta.getName(prevAmmoId), prevAmmoId);
+					long cost = (long) Math.max(0, meta.getUnitPrice(prevAmmoId)) * spent;
+					recordUsage("ammo:" + prevAmmoId, name, prevAmmoId, SupplyCategory.AMMO, spent, cost);
 					deltaGp += cost;
 				}
 			}
 
-			if (weaponId > 0 && weaponId == prevWeaponId && prevWeaponQty > 1 && prevWeaponQty > weaponQty)
+			if (prevWeaponId > 0 && prevWeaponQty > 0 && (weaponId == prevWeaponId || weaponId <= 0))
 			{
-				int spent = prevWeaponQty - weaponQty;
-				if (spent <= 10)
+				int nowWeaponQty = weaponId == prevWeaponId ? weaponQty : 0;
+				int spent = prevWeaponQty - nowWeaponQty;
+				int maxAllowed = weaponId == prevWeaponId ? 10 : 3;
+				if (spent > 0 && spent <= maxAllowed)
 				{
-					String name = cleanName(meta.getName(weaponId), weaponId);
-					long cost = (long) Math.max(0, meta.getUnitPrice(weaponId)) * spent;
-					recordUsage("ammo:" + weaponId, name, weaponId, SupplyCategory.AMMO, spent, cost);
+					String name = cleanName(meta.getName(prevWeaponId), prevWeaponId);
+					long cost = (long) Math.max(0, meta.getUnitPrice(prevWeaponId)) * spent;
+					recordUsage("ammo:" + prevWeaponId, name, prevWeaponId, SupplyCategory.AMMO, spent, cost);
 					deltaGp += cost;
 				}
 			}
@@ -297,7 +343,7 @@ public final class SupplyBurnTracker
 				int prevQty = prevInv.getOrDefault(cballId, 0);
 				int nowQty = safeInv.getOrDefault(cballId, 0);
 				int spent = prevQty - nowQty;
-				if (spent > 0 && spent <= 30 && !wasRecentlyDropped(cballId, tick))
+				if (spent > 0 && spent <= 60 && !wasRecentlyDropped(cballId, tick))
 				{
 					String name = cleanName(meta.getName(cballId), cballId);
 					long cost = (long) Math.max(0, meta.getUnitPrice(cballId)) * spent;
@@ -324,6 +370,74 @@ public final class SupplyBurnTracker
 
 		captureBaseline(safeInv, currentRunes, ammoId, ammoQty, weaponId, weaponQty);
 		return deltaGp;
+	}
+
+	private long detectMultiBiteFood(
+		Map<Integer, Integer> before,
+		Map<Integer, Integer> after,
+		int tick,
+		ItemMetaLookup meta)
+	{
+		Map<String, Integer> beforeBites = new HashMap<>();
+		Map<String, MultiBiteSpec> specByKey = new HashMap<>();
+		Map<String, Boolean> droppedByKey = new HashMap<>();
+
+		for (Map.Entry<Integer, Integer> entry : before.entrySet())
+		{
+			MultiBiteSpec spec = MULTI_BITE_SPECS.get(entry.getKey());
+			if (spec == null || entry.getValue() <= 0)
+			{
+				continue;
+			}
+			beforeBites.merge(spec.key, entry.getValue() * spec.bites, Integer::sum);
+			specByKey.putIfAbsent(spec.key, spec);
+			if (wasRecentlyDropped(entry.getKey(), tick))
+			{
+				droppedByKey.put(spec.key, Boolean.TRUE);
+			}
+		}
+		if (beforeBites.isEmpty())
+		{
+			return 0L;
+		}
+
+		Map<String, Integer> afterBites = new HashMap<>();
+		for (Map.Entry<Integer, Integer> entry : after.entrySet())
+		{
+			MultiBiteSpec spec = MULTI_BITE_SPECS.get(entry.getKey());
+			if (spec != null && entry.getValue() > 0)
+			{
+				afterBites.merge(spec.key, entry.getValue() * spec.bites, Integer::sum);
+			}
+		}
+
+		long costAdded = 0L;
+		for (Map.Entry<String, Integer> entry : beforeBites.entrySet())
+		{
+			String key = entry.getKey();
+			if (Boolean.TRUE.equals(droppedByKey.get(key)))
+			{
+				continue;
+			}
+			int bitesEaten = entry.getValue() - afterBites.getOrDefault(key, 0);
+			if (bitesEaten <= 0 || bitesEaten > 2)
+			{
+				continue;
+			}
+			MultiBiteSpec spec = specByKey.get(key);
+			long fullPrice = Math.max(0L, meta.getUnitPrice(spec.fullItemId));
+			long perBite = spec.maxBites > 0 ? Math.round((double) fullPrice / spec.maxBites) : 0L;
+			long cost = perBite * bitesEaten;
+			recordUsage("food:" + key, spec.displayName + " (bite)", spec.fullItemId, SupplyCategory.FOOD, bitesEaten, cost);
+			costAdded += cost;
+		}
+		return costAdded;
+	}
+
+	private static boolean wasRecentlyConsumed(Map<Integer, Integer> map, int itemId, int tick)
+	{
+		Integer t = map.get(itemId);
+		return t != null && (tick - t) <= 3;
 	}
 
 	private long detectPotionDoses(
@@ -429,7 +543,9 @@ public final class SupplyBurnTracker
 			&& !lower.contains("fungicide")
 			&& !lower.contains("lyre")
 			&& !lower.contains("camulet")
-			&& !lower.contains("pouch");
+			&& !lower.contains("pouch")
+			&& !lower.contains("black mask")
+			&& !lower.contains("ogre bellows");
 	}
 
 	private void recordUsage(
@@ -524,7 +640,7 @@ public final class SupplyBurnTracker
 			}
 		}
 		items.sort(Comparator.comparingLong(SupplyUsage.Snapshot::getTotalCostGp).reversed()
-			.thenComparingLong(SupplyUsage.Snapshot::getUnitsConsumed).reversed());
+			.thenComparing(Comparator.comparingLong(SupplyUsage.Snapshot::getUnitsConsumed).reversed()));
 
 		long gpPerHour = 0L;
 		long lootGpPerHour = 0L;
@@ -556,7 +672,7 @@ public final class SupplyBurnTracker
 			lootItems.add(new LootSnapshot(e.itemId, e.displayName, e.quantity, e.totalValueGp));
 		}
 		lootItems.sort(Comparator.comparingLong(LootSnapshot::getTotalValueGp).reversed()
-			.thenComparingLong(LootSnapshot::getQuantity).reversed());
+			.thenComparing(Comparator.comparingLong(LootSnapshot::getQuantity).reversed()));
 
 		return new BurnSnapshot(
 			totalCostGp,

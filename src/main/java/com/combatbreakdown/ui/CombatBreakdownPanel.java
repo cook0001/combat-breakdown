@@ -79,9 +79,13 @@ public class CombatBreakdownPanel extends PluginPanel
 
 	private static final Color GREEN = new Color(46, 196, 118);
 	private static final Color GREEN_FILL = new Color(46, 196, 118, 45);
+	private static final Color ACTIVE_BORDER_GREEN = new Color(40, 126, 82);
 	private static final Color GOLD = new Color(235, 180, 48);
+	private static final Color ORANGE = new Color(235, 138, 62);
 	private static final Color RED = new Color(232, 92, 92);
+	private static final Color RESET_BTN_BG = new Color(138, 52, 56);
 	private static final Color BLUE = new Color(110, 186, 255);
+	private static final Color PIN_ACTIVE_BG = new Color(62, 104, 160);
 	private static final Color PURPLE = new Color(180, 134, 245);
 	private static final Color SURFACE_CARD = new Color(36, 39, 44);
 	private static final Color SURFACE_ELEVATED = new Color(46, 51, 58);
@@ -95,6 +99,8 @@ public class CombatBreakdownPanel extends PluginPanel
 	private final ItemManager itemManager;
 
 	private Tab activeTab = Tab.LIVE;
+	private Tab lastRenderedTab;
+	private String lastHistorySignature = "";
 	private final Map<Tab, JButton> tabButtons = new LinkedHashMap<>();
 	private final JLabel statusBadge = new JLabel("IDLE");
 	private final JLabel toastLabel = new JLabel("");
@@ -193,7 +199,7 @@ public class CombatBreakdownPanel extends PluginPanel
 			showToast("Pinned Setup A - ready for Setup B");
 		});
 
-		JButton resetBtn = flatButton("Reset", new Color(138, 52, 56));
+		JButton resetBtn = flatButton("Reset", RESET_BTN_BG);
 		resetBtn.setToolTipText("Reset live session metrics and supply counters (keeps saved target history)");
 		resetBtn.addActionListener(e ->
 		{
@@ -245,19 +251,19 @@ public class CombatBreakdownPanel extends PluginPanel
 		SessionSnapshot session = plugin.getLatestSession();
 		BurnSnapshot burn = plugin.getLatestBurn();
 
-		if (session == null || !session.isSessionStarted())
-		{
-			statusBadge.setText("IDLE");
-			statusBadge.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
-			pauseBtn.setText("Pause");
-			pauseBtn.setBackground(SURFACE_ELEVATED);
-		}
-		else if (session.isPaused())
+		if (session != null && session.isPaused())
 		{
 			statusBadge.setText("PAUSED");
 			statusBadge.setForeground(RED);
 			pauseBtn.setText("Resume");
 			pauseBtn.setBackground(PILL_ACTIVE);
+		}
+		else if (session == null || !session.isSessionStarted())
+		{
+			statusBadge.setText("IDLE");
+			statusBadge.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+			pauseBtn.setText("Pause");
+			pauseBtn.setBackground(SURFACE_ELEVATED);
 		}
 		else if (session.isInActiveCombat())
 		{
@@ -275,7 +281,7 @@ public class CombatBreakdownPanel extends PluginPanel
 		}
 
 		boolean hasPin = session != null && session.getPinnedComparison() != null;
-		pinBtn.setBackground(hasPin ? new Color(62, 104, 160) : SURFACE_ELEVATED);
+		pinBtn.setBackground(hasPin ? PIN_ACTIVE_BG : SURFACE_ELEVATED);
 
 		for (Map.Entry<Tab, JButton> entry : tabButtons.entrySet())
 		{
@@ -284,6 +290,16 @@ public class CombatBreakdownPanel extends PluginPanel
 			entry.getValue().setForeground(selected ? Color.WHITE : ColorScheme.LIGHT_GRAY_COLOR);
 		}
 
+		if (activeTab == Tab.HISTORY && lastRenderedTab == Tab.HISTORY)
+		{
+			String sig = historySignature(session);
+			if (sig.equals(lastHistorySignature))
+			{
+				return;
+			}
+		}
+
+		lastRenderedTab = activeTab;
 		bodyPanel.removeAll();
 		switch (activeTab)
 		{
@@ -294,6 +310,7 @@ public class CombatBreakdownPanel extends PluginPanel
 				buildEconomyTab(session, burn);
 				break;
 			case HISTORY:
+				lastHistorySignature = historySignature(session);
 				buildHistoryTab(session);
 				break;
 			default:
@@ -301,6 +318,22 @@ public class CombatBreakdownPanel extends PluginPanel
 		}
 		bodyPanel.revalidate();
 		bodyPanel.repaint();
+	}
+
+	private static String historySignature(SessionSnapshot session)
+	{
+		if (session == null)
+		{
+			return "none";
+		}
+		int targets = session.getTargetSummaries().size();
+		int recent = session.getRecentFights().size();
+		long lootSum = 0L;
+		for (TargetSummary t : session.getTargetSummaries())
+		{
+			lootSum += t.getTotalLootValueGp();
+		}
+		return session.getSessionKills() + ":" + targets + ":" + recent + ":" + lootSum;
 	}
 
 	private void buildLiveTab(SessionSnapshot session, BurnSnapshot burn)
@@ -326,7 +359,7 @@ public class CombatBreakdownPanel extends PluginPanel
 		}
 
 		// 1. Dual DPS + Core Stats Card
-		JPanel dpsCard = cardPanel(session.isInActiveCombat() ? new Color(40, 126, 82) : BORDER_SUBTLE);
+		JPanel dpsCard = cardPanel(session.isInActiveCombat() ? ACTIVE_BORDER_GREEN : BORDER_SUBTLE);
 		if (!session.getActiveTargetName().isEmpty())
 		{
 			String targetLine = session.getActiveTargetName();
@@ -626,7 +659,10 @@ public class CombatBreakdownPanel extends PluginPanel
 		if (wep.getWeaponItemId() > 0)
 		{
 			AsyncBufferedImage img = itemManager.getImage(wep.getWeaponItemId());
-			img.addTo(iconLbl);
+			if (img != null)
+			{
+				img.addTo(iconLbl);
+			}
 		}
 		gbc.gridx = 0;
 		gbc.weightx = 0;
@@ -769,7 +805,10 @@ public class CombatBreakdownPanel extends PluginPanel
 		if (item.getIconItemId() > 0)
 		{
 			AsyncBufferedImage img = itemManager.getImage(item.getIconItemId());
-			img.addTo(iconLbl);
+			if (img != null)
+			{
+				img.addTo(iconLbl);
+			}
 		}
 		gbc.gridx = 0;
 		gbc.weightx = 0;
@@ -837,7 +876,10 @@ public class CombatBreakdownPanel extends PluginPanel
 		if (loot.getItemId() > 0)
 		{
 			AsyncBufferedImage img = itemManager.getImage(loot.getItemId());
-			img.addTo(iconLbl);
+			if (img != null)
+			{
+				img.addTo(iconLbl);
+			}
 		}
 		gbc.gridx = 0;
 		gbc.weightx = 0;
@@ -878,7 +920,7 @@ public class CombatBreakdownPanel extends PluginPanel
 		JButton csvBtn = flatButton("Copy CSV", SURFACE_ELEVATED);
 		csvBtn.addActionListener(e -> copyToClipboard(plugin.buildHistoryCsv(), "Copied target history CSV"));
 
-		JButton clearBtn = flatButton("Clear History", new Color(138, 52, 56));
+		JButton clearBtn = flatButton("Clear History", RESET_BTN_BG);
 		clearBtn.addActionListener(e ->
 		{
 			int confirm = JOptionPane.showConfirmDialog(
@@ -973,8 +1015,15 @@ public class CombatBreakdownPanel extends PluginPanel
 
 	private void copyToClipboard(String text, String toast)
 	{
-		Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
-		showToast(toast);
+		try
+		{
+			Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
+			showToast(toast);
+		}
+		catch (IllegalStateException ex)
+		{
+			showToast("Clipboard unavailable");
+		}
 	}
 
 	private void showToast(String message)
@@ -1008,7 +1057,7 @@ public class CombatBreakdownPanel extends PluginPanel
 		}
 		if ("Low".equals(label))
 		{
-			return new Color(235, 138, 62);
+			return ORANGE;
 		}
 		if ("Mid".equals(label) || "Hit".equals(label))
 		{

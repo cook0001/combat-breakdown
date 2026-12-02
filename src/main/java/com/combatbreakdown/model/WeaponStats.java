@@ -45,6 +45,11 @@ public final class WeaponStats
 		activeTicks++;
 	}
 
+	public int getActiveTicks()
+	{
+		return activeTicks;
+	}
+
 	public Snapshot toSnapshot()
 	{
 		return toSnapshot(0);

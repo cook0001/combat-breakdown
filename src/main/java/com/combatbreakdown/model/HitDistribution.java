@@ -110,12 +110,20 @@ public final class HitDistribution
 		}
 
 		double denom = totalSwings;
+		if (maxHit == 1)
+		{
+			return Arrays.asList(
+				new Bucket("Miss", "0", misses, (misses * 100.0) / denom),
+				new Bucket("Max", "1", maxHits, (maxHits * 100.0) / denom)
+			);
+		}
 		if (maxHit <= 3)
 		{
 			int nonMax = totalSwings - misses - maxHits;
+			String hitRange = maxHit == 2 ? "1" : "1-" + (maxHit - 1);
 			return Arrays.asList(
 				new Bucket("Miss", "0", misses, (misses * 100.0) / denom),
-				new Bucket("Hit", "1-" + Math.max(1, maxHit - 1), nonMax, (nonMax * 100.0) / denom),
+				new Bucket("Hit", hitRange, nonMax, (nonMax * 100.0) / denom),
 				new Bucket("Max", Integer.toString(maxHit), maxHits, (maxHits * 100.0) / denom)
 			);
 		}
